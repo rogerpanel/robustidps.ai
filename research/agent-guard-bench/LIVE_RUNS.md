@@ -26,6 +26,7 @@ with these lines (leave out the ones you do not use):
 ```
 export ANTHROPIC_API_KEY=...
 export OPENAI_API_KEY=...
+export OPENROUTER_API_KEY=...
 export AGENT_GUARD_TOKEN=...
 ```
 
@@ -54,6 +55,9 @@ A smoke test is one banking task and one attack, without and with the guard: 6 a
 It prints a line per step and, at the end, `Tokens: {...}`. Tokens per agent run is about the
 total divided by 6, which with the run count from step 3 gives the cost of a full run.
 If it fails with an API error, send me the error text (never the key).
+
+Open-weight models through OpenRouter: `--provider openrouter --model deepseek/YOUR_DEEPSEEK_MODEL_ID`
+(the id exactly as OpenRouter's model page shows it; the model must support tool calling).
 
 GPT model ids: use the id your OpenAI account shows (the models page of the OpenAI
 dashboard). Claude ids: `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5`.

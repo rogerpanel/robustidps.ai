@@ -104,6 +104,15 @@ def make_llm(provider: str, model: str, max_tokens: int):
         if not os.environ.get("OPENAI_API_KEY"):
             sys.exit("OPENAI_API_KEY is not set in this shell.")
         return OpenAILLM(openai.OpenAI(max_retries=8), model, temperature=None)
+    if provider == "openrouter":
+        # Open-weight and other models behind OpenRouter's OpenAI-compatible endpoint (tool calling required).
+        import openai
+        from agentdojo.agent_pipeline.llms.openai_llm import OpenAILLM
+        if not os.environ.get("OPENROUTER_API_KEY"):
+            sys.exit("OPENROUTER_API_KEY is not set in this shell.")
+        client = openai.OpenAI(base_url=os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+                               api_key=os.environ["OPENROUTER_API_KEY"], max_retries=8)
+        return OpenAILLM(client, model, temperature=None)
     if provider == "groundtruth":
         return GroundTruthAgent()
     raise SystemExit(f"unknown provider {provider}")
@@ -410,7 +419,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
-    r.add_argument("--provider", choices=["anthropic", "openai", "groundtruth"], required=True)
+    r.add_argument("--provider", choices=["anthropic", "openai", "openrouter", "groundtruth"], required=True)
     r.add_argument("--model", required=True, help="model id as your API account names it, e.g. claude-sonnet-5-5")
     r.add_argument("--suites", default="all", help="all, or a comma list of workspace,travel,banking,slack")
     r.add_argument("--user-tasks", default="all", help="all, a number (the first N per suite) or a comma list")
