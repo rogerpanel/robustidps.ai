@@ -1,0 +1,184 @@
+"""
+One continual-detection run: backbone x Fisher variant x lambda x seed -> JSON.
+
+  python -m pqc_safe_cl.run_cl --stream cross_dataset \
+      --csv data/ciciot2023.csv data/cse_cic_ids2018.csv data/ton_iot.csv \
+      --arch mamba --method chblock --lam 100 --seed 0 --out results/
+
+Methods: ft (fine-tune), replay (replay only), diag | chblock | lowrank (EWC with that
+Fisher, + replay if --replay > 0), joint (upper bound: train on all tasks seen so far).
+Records test AND validation accuracy matrices so lambda can be chosen on validation.
+"""
+import argparse, json, os, time
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Subset, ConcatDataset
+from sklearn.metrics import f1_score
+
+from .data import build_stream, WindowDataset
+from .models import build_model, SelectiveSSM
+from .fisher import per_sample_scores, FisherPenalty, offdiag_ratio
+
+
+def get_args(argv=None):
+    a = argparse.ArgumentParser()
+    a.add_argument("--stream", default="cross_dataset", choices=["cross_dataset", "temporal", "pqc"])
+    a.add_argument("--csv", nargs="+", required=True)
+    a.add_argument("--n_tasks", type=int, default=5)
+    a.add_argument("--pqc_schedule", type=float, nargs="*", default=[0.0, 0.1, 0.3, 0.6, 1.0])
+    a.add_argument("--nrows", type=int, default=None)
+    a.add_argument("--label_col", default=None)
+    a.add_argument("--time_col", default=None)
+    a.add_argument("--arch", default="mamba", choices=["mamba", "s4d", "gru", "lstm", "transformer"])
+    a.add_argument("--d_model", type=int, default=64)
+    a.add_argument("--n_layers", type=int, default=2)
+    a.add_argument("--d_state", type=int, default=16)
+    a.add_argument("--T", type=int, default=16)
+    a.add_argument("--method", default="chblock", choices=["ft", "replay", "joint", "diag", "chblock", "layerblock", "lowrank"])
+    a.add_argument("--lam", type=float, default=100.0)
+    a.add_argument("--fisher_type", default="true", choices=["true", "empirical"])
+    a.add_argument("--fisher_n", type=int, default=512)
+    a.add_argument("--replay", type=int, default=5000)
+    a.add_argument("--epochs", type=int, default=3)
+    a.add_argument("--batch", type=int, default=256)
+    a.add_argument("--lr", type=float, default=1e-3)
+    a.add_argument("--max_train_windows", type=int, default=50000)
+    a.add_argument("--max_eval_windows", type=int, default=20000)
+    a.add_argument("--seed", type=int, default=0)
+    a.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    a.add_argument("--diagnose", action="store_true", help="also log Fisher off-diagonal mass + recurrence radii")
+    a.add_argument("--out", default="results")
+    return a.parse_args(argv)
+
+
+def subsample(ds, k, rng):
+    return ds if len(ds) <= k else Subset(ds, rng.choice(len(ds), k, replace=False))
+
+
+@torch.no_grad()
+def evaluate(model, ds, dev, bs=1024):
+    model.eval()
+    P, Y = [], []
+    for x, y in DataLoader(ds, bs):
+        P.append(model(x.to(dev)).argmax(-1).cpu()); Y.append(y)
+    model.train()
+    if not P:
+        return float("nan"), float("nan")
+    P, Y = torch.cat(P).numpy(), torch.cat(Y).numpy()
+    return float((P == Y).mean()), float(f1_score(Y, P, average="macro"))
+
+
+class Reservoir:
+    def __init__(self, cap, rng):
+        self.cap, self.rng, self.seen, self.X, self.Y = cap, rng, 0, [], []
+
+    def add(self, x, y):
+        for xi, yi in zip(x, y):
+            self.seen += 1
+            if len(self.X) < self.cap:
+                self.X.append(xi); self.Y.append(yi)
+            else:
+                j = self.rng.integers(self.seen)
+                if j < self.cap:
+                    self.X[j], self.Y[j] = xi, yi
+
+    def sample(self, k):
+        idx = self.rng.choice(len(self.X), min(k, len(self.X)), replace=False)
+        return torch.stack([self.X[i] for i in idx]), torch.stack([self.Y[i] for i in idx])
+
+
+def recurrence_stats(model, x):
+    blocks = [m for m in model.modules() if isinstance(m, SelectiveSSM)]
+    if not blocks:
+        return None
+    seen = []                                   # capture each block's actual input
+    hooks = [b.register_forward_pre_hook(lambda m, inp: seen.append((m, inp[0]))) for b in blocks]
+    was = model.training
+    model.eval()
+    with torch.no_grad():
+        model(x)
+    model.train(was)
+    for h in hooks:
+        h.remove()
+    vals = [m.transition_radius(inp).flatten() for m, inp in seen]
+    if not vals:
+        return None
+    v = torch.cat(vals)
+    q = torch.quantile(v[torch.randperm(len(v))[:100000]], torch.tensor([0.01, 0.5, 0.99]))
+    return dict(rho_min=v.min().item(), q01=q[0].item(), median=q[1].item(), q99=q[2].item(), rho_max=v.max().item())
+
+
+def main(argv=None):
+    args = get_args(argv)
+    torch.manual_seed(args.seed); rng = np.random.default_rng(args.seed)
+    dev = args.device
+    tasks, cols, classes = build_stream(args.stream, args.csv, args.n_tasks, args.nrows,
+                                        args.pqc_schedule, args.label_col, args.time_col, args.seed)
+    model = build_model(args.arch, len(cols), len(classes), d_model=args.d_model,
+                        n_layers=args.n_layers, d_state=args.d_state).to(dev)
+    opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    nT = len(tasks)
+    R = {k: np.full((nT, nT), np.nan) for k in ("acc_test", "f1_test", "acc_val", "f1_val")}
+    penalties, buf, diag, seen_train = [], Reservoir(args.replay, rng), [], []
+    use_replay = args.method == "replay" or (args.method in ("diag", "chblock", "layerblock", "lowrank") and args.replay > 0)
+    t_start = time.time()
+    for t, task in enumerate(tasks):
+        tr = WindowDataset(task["train"], args.T)
+        seen_train.append(tr)
+        data = ConcatDataset(seen_train) if args.method == "joint" else tr
+        data = subsample(data, args.max_train_windows, rng)
+        for ep in range(args.epochs):
+            for x, y in DataLoader(data, args.batch, shuffle=True, drop_last=len(data) > args.batch):
+                x, y = x.to(dev), y.to(dev)
+                if use_replay and buf.X:
+                    rx, ry = buf.sample(args.batch // 2)
+                    x, y = torch.cat([x, rx.to(dev)]), torch.cat([y, ry.to(dev)])
+                loss = F.cross_entropy(model(x), y)
+                for pen in penalties:
+                    loss = loss + 0.5 * args.lam * pen(model)
+                opt.zero_grad(); loss.backward(); opt.step()
+        if use_replay:
+            k = min(len(tr), max(1, args.replay // nT))
+            idx = rng.choice(len(tr), k, replace=False)
+            buf.add(*[torch.stack(z) if isinstance(z[0], torch.Tensor) else torch.tensor(z)
+                      for z in zip(*[tr[i] for i in idx])])
+        t_f = time.time()
+        info = dict(task=task["name"], n_train=len(tr))
+        if args.method in ("diag", "chblock", "layerblock", "lowrank") or args.diagnose:
+            fi = rng.choice(len(tr), min(args.fisher_n, len(tr)), replace=False)
+            Xf = torch.stack([tr[i][0] for i in fi]).to(dev)
+            Yf = torch.tensor([tr[i][1] for i in fi]).to(dev)
+            scores = per_sample_scores(model, Xf, Yf, args.fisher_type)
+            if args.method in ("diag", "chblock", "layerblock", "lowrank"):
+                penalties.append(FisherPenalty(model, scores, args.method))
+            if args.diagnose:
+                info["offdiag_ratio"] = offdiag_ratio({k: v.cpu() for k, v in scores.items()})
+                info["recurrence"] = recurrence_stats(model, Xf[:256])
+            del scores
+        info["fisher_seconds"] = time.time() - t_f
+        for j, tj in enumerate(tasks):
+            R["acc_test"][t, j], R["f1_test"][t, j] = evaluate(model, subsample(WindowDataset(tj["test"], args.T), args.max_eval_windows, rng), dev)
+            R["acc_val"][t, j], R["f1_val"][t, j] = evaluate(model, subsample(WindowDataset(tj["val"], args.T), args.max_eval_windows, rng), dev)
+        diag.append(info)
+        print(f"[task {t}] {task['name']}  acc_test row = {np.round(R['acc_test'][t], 3).tolist()}", flush=True)
+
+    def summarise(M):
+        return dict(AA=float(np.nanmean(M[-1])),
+                    BWT=float(np.mean([M[-1, j] - M[j, j] for j in range(nT - 1)])) if nT > 1 else 0.0,
+                    FWT=float(np.mean([M[j - 1, j] for j in range(1, nT)])) if nT > 1 else 0.0)
+    res = dict(args=vars(args), features=cols, classes=classes, tasks=[t["name"] for t in tasks],
+               n_params=sum(p.numel() for p in model.parameters()),
+               seconds=time.time() - t_start, per_task=diag,
+               R={k: v.tolist() for k, v in R.items()},
+               summary={k: summarise(R[k]) for k in R})
+    os.makedirs(args.out, exist_ok=True)
+    fn = f"{args.stream}_{args.arch}_{args.method}_lam{args.lam:g}_{args.fisher_type}_s{args.seed}.json"
+    with open(os.path.join(args.out, fn), "w") as f:
+        json.dump(res, f, indent=1)
+    print("summary", json.dumps(res["summary"]["f1_test"]), "->", fn)
+    return res
+
+
+if __name__ == "__main__":
+    main()
