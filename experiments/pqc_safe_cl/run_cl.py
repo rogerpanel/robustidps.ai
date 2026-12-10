@@ -49,6 +49,8 @@ def get_args(argv=None):
     a.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a.add_argument("--diagnose", action="store_true", help="also log Fisher off-diagonal mass + recurrence radii")
     a.add_argument("--out", default="results")
+    a.add_argument("--skip_existing", nargs="*", default=None,
+                   help="skip if this run's JSON already exists in --out or in any listed folder (searched recursively)")
     return a.parse_args(argv)
 
 
@@ -111,6 +113,13 @@ def recurrence_stats(model, x):
 
 def main(argv=None):
     args = get_args(argv)
+    fn = f"{args.stream}_{args.arch}_{args.method}_lam{args.lam:g}_{args.fisher_type}_s{args.seed}.json"
+    if args.skip_existing is not None:
+        import glob
+        for d in [args.out] + list(args.skip_existing):
+            if glob.glob(os.path.join(d, "**", fn), recursive=True):
+                print("skip (exists):", fn)
+                return None
     torch.manual_seed(args.seed); rng = np.random.default_rng(args.seed)
     dev = args.device
     tasks, cols, classes = build_stream(args.stream, args.csv, args.n_tasks, args.nrows,
@@ -173,7 +182,6 @@ def main(argv=None):
                R={k: v.tolist() for k, v in R.items()},
                summary={k: summarise(R[k]) for k in R})
     os.makedirs(args.out, exist_ok=True)
-    fn = f"{args.stream}_{args.arch}_{args.method}_lam{args.lam:g}_{args.fisher_type}_s{args.seed}.json"
     with open(os.path.join(args.out, fn), "w") as f:
         json.dump(res, f, indent=1)
     print("summary", json.dumps(res["summary"]["f1_test"]), "->", fn)

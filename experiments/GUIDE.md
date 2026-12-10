@@ -31,10 +31,11 @@ end-to-end on CPU with synthetic data. Steps 5–7 are specified here and will b
 
 ## Part C — Step by step
 
-### Step 0 — How we work: you run over SSH, I analyse
+### Step 0 — How we work: you run, I analyse
 
-You deploy from your MacBook as usual; the server needs no Claude Code. Each stage is one command, and the results come
-back to me as one small file you upload to the chat. Full runbook: [`server/RUNBOOK.md`](server/RUNBOOK.md).
+Recommended: the Google Colab notebook [`colab/PQC_experiments.ipynb`](colab/PQC_experiments.ipynb) (GPU, results kept
+on Google Drive, resumes after disconnects). Alternative: any separate server over SSH. Each stage ends with one small
+`results_*.tar.gz` you upload to the chat. Instructions: [`server/RUNBOOK.md`](server/RUNBOOK.md).
 
 ### Step 1 — Environment (server)
 `bash experiments/server/run_stage.sh setup`, then `check`. See the runbook.

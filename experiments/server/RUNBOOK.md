@@ -1,3 +1,20 @@
+# Runbook
+
+## Recommended: Google Colab (GPU)
+1. Open the notebook in Colab: **File → Open notebook → GitHub**, enter `rogerpanel/robustidps.ai`, pick branch
+   `claude/inspiring-planck-yo7bu7`, open `experiments/colab/PQC_experiments.ipynb`.
+   (Direct link, if it resolves the branch: https://colab.research.google.com/github/rogerpanel/robustidps.ai/blob/claude/inspiring-planck-yo7bu7/experiments/colab/PQC_experiments.ipynb)
+2. **Runtime → Change runtime type → T4 GPU.**
+3. Run the cells top to bottom with `STAGE = "preflight"`, then again with `"smoke"`. Upload each downloaded
+   `results_*.tar.gz` to the chat. I'll confirm settings before you start `"e2"`.
+4. For long stages, keep the tab open (free Colab disconnects idle sessions). If it disconnects, rerun all cells:
+   finished runs are skipped because results live in `MyDrive/pqc_results`.
+
+The Hetzner CPX32 (4 vCPU, 8 GB, no GPU) hosts robustidps.ai, so don't run experiments there. The SSH workflow below
+is for a separate server (for example a temporary hourly Hetzner CCX instance, deleted afterwards).
+
+---
+
 # Server runbook (SSH from your MacBook)
 
 Each block below is typed in your **Mac terminal**. Replace `USER@SERVER` with your Hetzner login (e.g. `root@1.2.3.4`).

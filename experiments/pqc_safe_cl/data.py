@@ -16,7 +16,7 @@ Stream types
                   task t draws a PQC share given by `--pqc_schedule` (e.g. measured
                   adoption shares), same attack families in every task.
 """
-import re
+import hashlib, os, pickle, re
 import numpy as np
 import pandas as pd
 import torch
@@ -112,8 +112,28 @@ def _split(X, y, fr=(0.7, 0.1, 0.2)):
 
 
 def build_stream(kind, paths, n_tasks=None, nrows=None, pqc_schedule=None, label_col=None, time_col=None, seed=0):
-    """Returns (tasks, feature_names, class_names); tasks = list of dict(train, val, test, name)."""
-    rng = np.random.default_rng(seed)
+    """Returns (tasks, feature_names, class_names); tasks = list of dict(train, val, test, name).
+
+    Cached on disk (env PQC_CACHE, default ~/.cache/pqc_safe_cl) so a grid of hundreds of runs
+    parses each CSV once; the cache key covers the files' paths, sizes and mtimes and all options.
+    """
+    key = repr((kind, [(os.path.abspath(p), os.path.getsize(p), os.path.getmtime(p)) for p in paths],
+                n_tasks, nrows, list(pqc_schedule or []), label_col, time_col, COARSE, _RULES, 2))
+    cdir = os.path.expanduser(os.environ.get("PQC_CACHE", "~/.cache/pqc_safe_cl"))
+    cfile = os.path.join(cdir, hashlib.sha1(key.encode()).hexdigest() + ".pkl")
+    if os.path.exists(cfile):
+        with open(cfile, "rb") as f:
+            return pickle.load(f)
+    out = _build_stream(kind, paths, n_tasks, nrows, pqc_schedule, label_col, time_col)
+    os.makedirs(cdir, exist_ok=True)
+    tmp = f"{cfile}.{os.getpid()}.tmp"
+    with open(tmp, "wb") as f:
+        pickle.dump(out, f, protocol=4)
+    os.replace(tmp, cfile)              # atomic: concurrent runs never read a half-written cache
+    return out
+
+
+def _build_stream(kind, paths, n_tasks, nrows, pqc_schedule, label_col, time_col):
     loaded = [load_csv(p, label_col, nrows, time_col) for p in paths]
     cols = common_columns([l[0] for l in loaded]) if len(loaded) > 1 else list(loaded[0][0].columns)
     cls_idx = {c: i for i, c in enumerate(COARSE)}
