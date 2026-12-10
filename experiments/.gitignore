@@ -2,3 +2,6 @@ __pycache__/
 results/
 .venv/
 *.pt
+logs/
+server/stage.env
+results_*.tar.gz

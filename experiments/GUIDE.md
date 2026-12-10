@@ -31,40 +31,13 @@ end-to-end on CPU with synthetic data. Steps 5–7 are specified here and will b
 
 ## Part C — Step by step
 
-### Step 0 — Give me access (pick one)
+### Step 0 — How we work: you run over SSH, I analyse
 
-**Option 1 (recommended): Remote Control on the Hetzner server.** I can then run, watch and fix the jobs myself.
-```bash
-curl -fsSL https://claude.ai/install.sh | bash
-```
-```bash
-mkdir -p ~/pqc && cd ~/pqc && git clone https://github.com/rogerpanel/robustidps.ai.git
-```
-```bash
-cd ~/pqc/robustidps.ai && claude remote-control
-```
-Then tell me in this chat; I'll request the folder (you approve once). This environment cannot take SSH keys, so Remote
-Control is the way for me to run commands there.
-
-**Option 2: you run, I analyse.** Run the commands below on the server and push the `results/` folder (JSON only, small)
-to a branch; I'll pull and analyse it here.
-
-**Kaggle:** download on the server, not here (files are large). Put your `kaggle.json` in `~/.kaggle/` on the server.
-
-**Hardware:** one GPU with ≥ 20 GB (e.g. Hetzner GEX44, RTX 4000 SFF Ada) runs Steps 2–4 and 7. Step 6 (MARL) is mostly
-CPU-bound: ≥ 16 cores helps more than a second GPU.
+You deploy from your MacBook as usual; the server needs no Claude Code. Each stage is one command, and the results come
+back to me as one small file you upload to the chat. Full runbook: [`server/RUNBOOK.md`](server/RUNBOOK.md).
 
 ### Step 1 — Environment (server)
-```bash
-cd ~/pqc/robustidps.ai/experiments && python3 -m venv .venv && . .venv/bin/activate
-```
-```bash
-pip install torch pandas scikit-learn numpy
-```
-Sanity check on synthetic data (≈ 1 min):
-```bash
-mkdir -p /tmp/syn && python -m pqc_safe_cl.make_synthetic /tmp/syn && python -m pqc_safe_cl.run_cl --csv /tmp/syn/syn0.csv /tmp/syn/syn1.csv /tmp/syn/syn2.csv --method layerblock --epochs 1 --max_train_windows 2000 --out /tmp/syn/res
-```
+`bash experiments/server/run_stage.sh setup`, then `check`. See the runbook.
 
 ### Step 2 — Data (server)
 ```bash
