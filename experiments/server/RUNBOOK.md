@@ -5,7 +5,8 @@
    `claude/inspiring-planck-yo7bu7`, open `experiments/colab/PQC_experiments.ipynb`.
    (Direct link, if it resolves the branch: https://colab.research.google.com/github/rogerpanel/robustidps.ai/blob/claude/inspiring-planck-yo7bu7/experiments/colab/PQC_experiments.ipynb)
 2. **Runtime → Change runtime type → T4 GPU.**
-3. Run the cells top to bottom with `STAGE = "preflight"`, then again with `"smoke"`. Upload each downloaded
+3. In Colab **Secrets** (key icon), add `KAGGLE_USERNAME` and `KAGGLE_KEY` (or `KAGGLE_API_TOKEN`) with Notebook
+   access on. Run the cells top to bottom with `STAGE = "preflight"`, then again with `"smoke"`. Upload each downloaded
    `results_*.tar.gz` to the chat. I'll confirm settings before you start `"e2"`.
 4. For long stages, keep the tab open (free Colab disconnects idle sessions). If it disconnects, rerun all cells:
    finished runs are skipped because results live in `MyDrive/pqc_results`.
