@@ -19,6 +19,30 @@ from pqc_safe_cl.data import coarse_label, norm, NON_FEATURES  # noqa: E402
 LABEL_CANDS = ("Label", "label", "attack_cat", "type", "class")
 
 
+def time_order(head):
+    """For columns that look like timestamps: parse rate, fraction of rows in non-decreasing order, range."""
+    out = {}
+    for c in head.columns:
+        lc = c.lower()
+        if not any(k in lc for k in ("time", "stamp", "date")) and lc not in ("ts", "stime", "ltime", "frame.time"):
+            continue
+        col = head[c]
+        num = pd.to_numeric(col, errors="coerce")
+        if num.notna().mean() > 0.9 and num.min() > 9e8:                     # unix epoch seconds or ms
+            t = pd.to_datetime(num, unit="ms" if num.median() > 1e11 else "s", errors="coerce")
+        elif num.notna().mean() > 0.9:
+            continue                                                         # a duration/count, not a clock
+        else:
+            t = pd.to_datetime(col, errors="coerce", format="mixed")
+        ok = t.notna().mean()
+        if ok < 0.9:
+            continue
+        d = t.dropna()
+        out[c] = dict(parse_rate=round(float(ok), 3), sorted_fraction=round(float((d.diff().dropna() >= pd.Timedelta(0)).mean()), 3),
+                      start=str(d.min()), end=str(d.max()))
+    return out
+
+
 def inspect(path, sample_rows):
     head = pd.read_csv(path, nrows=sample_rows, low_memory=False)
     head.columns = [c.strip() for c in head.columns]
@@ -48,6 +72,11 @@ def inspect(path, sample_rows):
     num = head[feats].apply(pd.to_numeric, errors="coerce")
     rep["non_numeric_features"] = [c for c in feats if num[c].isna().mean() > 0.5]
     rep["normalised_features"] = sorted({norm(c) for c in feats} - {norm(c) for c in rep["non_numeric_features"]})
+    rep["time_order"] = time_order(head)
+    rep["group_columns"] = {c: int(head[c].nunique()) for c in head.columns
+                            if any(k in c.lower().replace(" ", "_") for k in ("src_ip", "source_ip", "ip.src", "src_host", "flow_id", "flow id", "srcip"))}
+    rep["list_like_columns"] = [c for c in head.columns if head[c].dtype == object
+                                and head[c].astype(str).str.match(r"^\s*[\[\(].*[,;].*[\]\)]\s*$").mean() > 0.5]
     rep["row_order_label_runs"] = int((head[label_col] != head[label_col].shift()).sum()) if label_col else None
     return rep
 
