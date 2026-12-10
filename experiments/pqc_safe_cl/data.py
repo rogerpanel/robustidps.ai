@@ -60,6 +60,12 @@ def load_csv(path, label_col=None, nrows=None, time_col=None):
                 break
     if label_col is None:
         raise ValueError(f"{path}: no label column found; pass --label_col")
+    # Binary 0/1 labels next to a multi-class attack column (TON_IoT: label + type): use the multi-class one.
+    if df[label_col].nunique() <= 2:
+        for cand in ("type", "attack_cat", "Attack", "attack_type"):
+            if cand in df.columns and cand != label_col and df[cand].nunique() > 2:
+                label_col = cand
+                break
     if time_col and time_col in df.columns:
         df = df.sort_values(time_col, kind="stable")
     y = df[label_col].map(coarse_label)

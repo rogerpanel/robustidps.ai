@@ -23,6 +23,9 @@ def inspect(path, sample_rows):
     head = pd.read_csv(path, nrows=sample_rows, low_memory=False)
     head.columns = [c.strip() for c in head.columns]
     label_col = next((c for c in LABEL_CANDS if c in head.columns), None)
+    if label_col and head[label_col].nunique() <= 2:           # same rule as data.load_csv
+        label_col = next((c for c in ("type", "attack_cat", "Attack", "attack_type")
+                          if c in head.columns and c != label_col and head[c].nunique() > 2), label_col)
     rep = dict(path=path, size_mb=round(os.path.getsize(path) / 2**20, 1), n_columns=len(head.columns),
                columns=list(head.columns), label_col=label_col)
     counts, rows = Counter(), 0
