@@ -131,11 +131,12 @@ def recurrence_stats(model, x):
 def main(argv=None):
     args = get_args(argv)
     tag = args.tag or re.sub(r"[^a-z0-9]+", "-", os.path.splitext(os.path.basename(args.csv[0]))[0].lower())[:24]
-    fn = f"{tag}_{args.stream}_{args.arch}_{args.method}_lam{args.lam:g}_{args.fisher_type}_s{args.seed}.json"
+    rtag = f"_r{args.replay}" if args.replay != 5000 and args.method not in ("ft", "joint") else ""
+    fn = f"{tag}_{args.stream}_{args.arch}_{args.method}_lam{args.lam:g}_{args.fisher_type}{rtag}_s{args.seed}.json"
     if args.skip_existing is not None and not args.prepare_only:
         import glob
         for d in [args.out] + list(args.skip_existing):
-            if glob.glob(os.path.join(d, "**", fn), recursive=True):
+            if [f for f in glob.glob(os.path.join(d, "**", fn), recursive=True) if f"{os.sep}smoke{os.sep}" not in f]:
                 print("skip (exists):", fn)
                 return None
     torch.manual_seed(args.seed); rng = np.random.default_rng(args.seed)

@@ -18,7 +18,7 @@ LAMS = [1, 3, 10, 30, 100, 300, 1000, 3000, 10000]
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument("--preset", required=True, choices=["e1", "e2", "e2a", "e2f"])
+    a.add_argument("--preset", required=True, choices=["e1", "e2", "e2r", "e2a", "e2f"])
     a.add_argument("--csv", nargs="+", required=True)
     a.add_argument("--stream", default="cross_dataset")
     a.add_argument("--seeds", type=int, default=10)
@@ -39,6 +39,11 @@ def main():
                 jobs.append(f"{base} --arch mamba --method {m} --seed {s} --out {args.out}/e2")
             for m, lam in itertools.product(["diag", "chblock", "layerblock", "lowrank"], LAMS):
                 jobs.append(f"{base} --arch mamba --method {m} --lam {lam} --seed {s} --out {args.out}/e2")
+    elif args.preset == "e2r":      # replay-free: no stored traffic, the Fisher penalty is the only protection
+        for s in S:
+            jobs.append(f"{base} --arch mamba --method ft --seed {s} --out {args.out}/e2r")
+            for m, lam in itertools.product(["diag", "chblock", "layerblock", "lowrank"], LAMS):
+                jobs.append(f"{base} --arch mamba --method {m} --lam {lam} --replay 0 --seed {s} --out {args.out}/e2r")
     elif args.preset == "e2a":
         for arch, m, s in itertools.product(["mamba", "s4d", "gru", "lstm", "transformer"], ["diag", "chblock", "layerblock", "lowrank"], S):
             jobs.append(f"{base} --arch {arch} --method {m} --lam {args.lam} --diagnose --seed {s} --out {args.out}/e2a")
