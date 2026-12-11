@@ -20,7 +20,7 @@ LAMS_ARCH = [10000, 100000, 1000000]
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument("--preset", required=True, choices=["e1", "e2", "e2r", "e2rx", "e2a", "e2f", "e3"])
+    a.add_argument("--preset", required=True, choices=["e1", "e2", "e2r", "e2rx", "e2a", "e2f", "e3", "e4"])
     a.add_argument("--csv", nargs="+", required=True)
     a.add_argument("--stream", default="cross_dataset")
     a.add_argument("--seeds", type=int, default=10)
@@ -77,6 +77,15 @@ def main():
         for s, (arch, m, lam, r0, folder) in itertools.product(NEW, cfg):
             jobs.append(f"{base} --arch {arch} --method {m}" + (f" --lam {lam}" if lam else "") + (f" {R0}" if r0 else "")
                         + f" --seed {s} --out {args.out}/{folder}")
+    elif args.preset == "e4":
+        # (a) conformal false-alarm control on top of the main detectors; (b) low-rank adapters, replay-free.
+        cfg = [("mamba", "ft", ""), ("mamba", "replay", ""), ("mamba", "joint", ""),
+               ("mamba", "diag", "--lam 1"), ("mamba", "layerblock", "--lam 10"),
+               ("mamba", "layerblock", f"--lam 10000 {R0}"), ("lstm", "diag", f"--lam 100000 {R0}"),
+               ("mamba", "lora", "--lora_rank 4"), ("mamba", "lora", "--lora_rank 8"),
+               ("mamba", "lora", "--lora_rank 16"), ("lstm", "lora", "--lora_rank 8")]
+        for s, (arch, m, extra) in itertools.product(S, cfg):
+            jobs.append(f"{base} --arch {arch} --method {m} {extra} --conformal --seed {s} --out {args.out}/e4")
     for i, j in enumerate(jobs):
         print(f"CUDA_VISIBLE_DEVICES={args.gpus[i % len(args.gpus)]} {j}")
 

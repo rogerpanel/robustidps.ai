@@ -34,13 +34,16 @@ def get_args(argv=None):
     a.add_argument("--min_task_rows", type=int, default=20000, help="smaller periods merge into the previous task")
     a.add_argument("--seg_rows", type=int, default=500, help="blocked train/val/test split segment; 0 = one 70/10/20 cut")
     a.add_argument("--tag", default=None, help="results file prefix; default = first CSV's name")
+    a.add_argument("--conformal", action="store_true",
+                   help="after each day: conformal false-alarm control (split and adaptive) on that day and the next")
     a.add_argument("--prepare_only", action="store_true", help="build and cache the stream, print its tasks, exit")
     a.add_argument("--arch", default="mamba", choices=["mamba", "s4d", "gru", "lstm", "transformer"])
     a.add_argument("--d_model", type=int, default=64)
     a.add_argument("--n_layers", type=int, default=2)
     a.add_argument("--d_state", type=int, default=16)
     a.add_argument("--T", type=int, default=16)
-    a.add_argument("--method", default="chblock", choices=["ft", "replay", "joint", "diag", "chblock", "layerblock", "lowrank"])
+    a.add_argument("--method", default="chblock", choices=["ft", "replay", "joint", "diag", "chblock", "layerblock", "lowrank", "lora"])
+    a.add_argument("--lora_rank", type=int, default=8)
     a.add_argument("--lam", type=float, default=100.0)
     a.add_argument("--fisher_type", default="true", choices=["true", "empirical"])
     a.add_argument("--fisher_n", type=int, default=512)
@@ -131,8 +134,10 @@ def recurrence_stats(model, x):
 def main(argv=None):
     args = get_args(argv)
     tag = args.tag or re.sub(r"[^a-z0-9]+", "-", os.path.splitext(os.path.basename(args.csv[0]))[0].lower())[:24]
-    rtag = f"_r{args.replay}" if args.replay != 5000 and args.method not in ("ft", "joint") else ""
-    fn = f"{tag}_{args.stream}_{args.arch}_{args.method}_lam{args.lam:g}_{args.fisher_type}{rtag}{"_dg" if args.diagnose else ""}_s{args.seed}.json"
+    rtag = f"_r{args.replay}" if args.replay != 5000 and args.method not in ("ft", "joint", "lora") else ""
+    if args.method == "lora":
+        rtag = f"_rank{args.lora_rank}"
+    fn = f"{tag}_{args.stream}_{args.arch}_{args.method}_lam{args.lam:g}_{args.fisher_type}{rtag}{"_dg" if args.diagnose else ""}{"_cp" if args.conformal else ""}_s{args.seed}.json"
     if args.skip_existing is not None and not args.prepare_only:
         import glob
         for d in [args.out] + list(args.skip_existing):
@@ -158,8 +163,11 @@ def main(argv=None):
     penalties, buf, diag, seen_train = [], Reservoir(args.replay, rng), [], []
     use_replay = args.method == "replay" or (args.method in ("diag", "chblock", "layerblock", "lowrank") and args.replay > 0)
     t_start = time.time()
-    final_P, final_Y, nonfinite = [], [], 0
+    final_P, final_Y, nonfinite, seen_cal = [], [], 0, []
     for t, task in enumerate(tasks):
+        if args.method == "lora" and t >= 1:          # freeze the past, train one new low-rank pair per weight
+            from .lora import add_adapters
+            opt = torch.optim.Adam(add_adapters(model, args.lora_rank), lr=args.lr)
         tr = WindowDataset(task["train"], args.T)
         seen_train.append(tr)
         data = ConcatDataset(seen_train) if args.method == "joint" else tr
@@ -203,6 +211,16 @@ def main(argv=None):
                     R[f"{m}_{sp}"][t, j] = v
                 if sp == "test" and t == nT - 1:
                     final_P.append(P); final_Y.append(Y)
+        if args.conformal:
+            from . import conformal as cp
+            ben = lambda j: (lambda sc, y: sc[y == 0])(*cp.attack_scores(model, WindowDataset(tasks[j]["val"], args.T), dev, 5000))
+            seen_cal.append(ben(t))                       # day t's benign validation scores under the current model
+            if t:                                         # earlier days must be re-scored: the model has changed
+                seen_cal[:-1] = [ben(j) for j in range(t)]
+            tests = {"same_day": cp.attack_scores(model, WindowDataset(task["test"], args.T), dev)}
+            if t + 1 < nT:
+                tests["next_day"] = cp.attack_scores(model, WindowDataset(tasks[t + 1]["test"], args.T), dev)
+            info["conformal"] = cp.evaluate({"seen": np.concatenate(seen_cal), "last": seen_cal[-1]}, tests)
         diag.append(info)
         print(f"[task {t}] {task['name']}  acc_test row = {np.round(R['acc_test'][t], 3).tolist()}", flush=True)
 
