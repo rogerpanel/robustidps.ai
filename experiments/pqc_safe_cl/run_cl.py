@@ -111,7 +111,7 @@ def recurrence_stats(model, x):
     vals = [m.transition_radius(inp).flatten() for m, inp in seen]
     if not vals:
         return None
-    v = torch.cat(vals)
+    v = torch.cat(vals).float().cpu()
     q = torch.quantile(v[torch.randperm(len(v))[:100000]], torch.tensor([0.01, 0.5, 0.99]))
     return dict(rho_min=v.min().item(), q01=q[0].item(), median=q[1].item(), q99=q[2].item(), rho_max=v.max().item())
 

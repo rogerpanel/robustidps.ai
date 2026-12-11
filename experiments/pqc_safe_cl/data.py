@@ -22,7 +22,7 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
-COARSE = ["benign", "dos", "ddos", "recon", "bruteforce", "web", "malware_botnet", "spoofing_mitm", "exploit", "other"]
+COARSE = ["benign", "dos", "ddos", "recon", "bruteforce", "web", "malware_botnet", "infiltration", "spoofing_mitm", "exploit", "other"]
 _RULES = [
     ("benign", r"benign|normal"),
     ("ddos", r"ddos"),
@@ -30,7 +30,8 @@ _RULES = [
     ("recon", r"recon|scan|portscan|sweep|discovery|probe|scanning|fingerprint"),
     ("bruteforce", r"brute|ssh-patator|ftp-patator|dictionary|password"),
     ("web", r"sql|xss|injection|web|browser|upload|lfi|rfi"),
-    ("malware_botnet", r"bot|mirai|backdoor|ransom|trojan|malware|c2|infilt"),
+    ("infiltration", r"infilt"),               # IDS2018 insider infiltration: kept apart from botnet traffic
+    ("malware_botnet", r"bot|mirai|backdoor|ransom|trojan|malware|c2"),
     ("spoofing_mitm", r"spoof|mitm|arp|dns"),
     ("exploit", r"cve-|\brce\b|escape|exploit|privilege|heartbleed|vulnerab"),
 ]
