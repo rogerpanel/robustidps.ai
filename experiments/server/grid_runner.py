@@ -42,7 +42,7 @@ def pack(out, stage):
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument("stage", choices=["preflight", "smoke", "e1", "e2", "e2r", "e2rx", "e2a", "e2f"])
+    a.add_argument("stage", choices=["preflight", "smoke", "e1", "e2", "e2r", "e2rx", "e2a", "e2f", "e3"])
     a.add_argument("--data_dir", required=True)
     a.add_argument("--csvs", nargs="+", default=DEFAULT_CSVS, help="file names inside data_dir, in task order")
     a.add_argument("--stream", default="cross_dataset")

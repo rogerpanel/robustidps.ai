@@ -20,7 +20,7 @@ LAMS_ARCH = [10000, 100000, 1000000]
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument("--preset", required=True, choices=["e1", "e2", "e2r", "e2rx", "e2a", "e2f"])
+    a.add_argument("--preset", required=True, choices=["e1", "e2", "e2r", "e2rx", "e2a", "e2f", "e3"])
     a.add_argument("--csv", nargs="+", required=True)
     a.add_argument("--stream", default="cross_dataset")
     a.add_argument("--seeds", type=int, default=10)
@@ -61,6 +61,22 @@ def main():
     elif args.preset == "e2f":      # empirical Fisher (data labels) vs the true Fisher runs already in e2r
         for s, m, lam in itertools.product(S, ["diag", "layerblock"], LAMS_ARCH):
             jobs.append(f"{base} --arch mamba --method {m} --lam {lam} --fisher_type empirical {R0} --seed {s} --out {args.out}/e2r")
+    elif args.preset == "e3":
+        # Confirmation on NEW seeds 5-9 with lambda fixed to the value chosen on seeds 0-4, so the test on
+        # the new seeds is free of selection bias. Files go next to the earlier ones (same folders).
+        NEW = range(5, 10)
+        cfg = [  # (arch, method, lam, replay-free?, folder)
+            ("mamba", "ft", None, False, "e2"), ("mamba", "replay", None, False, "e2"), ("mamba", "joint", None, False, "e2"),
+            ("mamba", "diag", 1, False, "e2"), ("mamba", "layerblock", 10, False, "e2"),
+            ("mamba", "diag", 100000, True, "e2r"), ("mamba", "layerblock", 10000, True, "e2r"),
+            ("mamba", "lowrank", 3000, True, "e2r"),
+            ("lstm", "ft", None, False, "e2a"), ("lstm", "diag", 100000, True, "e2a"), ("lstm", "layerblock", 10000, True, "e2a"),
+            ("gru", "diag", 10000, True, "e2a"), ("gru", "layerblock", 10000, True, "e2a"),
+            ("s4d", "diag", 100000, True, "e2a"), ("s4d", "layerblock", 10000, True, "e2a"),
+        ]
+        for s, (arch, m, lam, r0, folder) in itertools.product(NEW, cfg):
+            jobs.append(f"{base} --arch {arch} --method {m}" + (f" --lam {lam}" if lam else "") + (f" {R0}" if r0 else "")
+                        + f" --seed {s} --out {args.out}/{folder}")
     for i, j in enumerate(jobs):
         print(f"CUDA_VISIBLE_DEVICES={args.gpus[i % len(args.gpus)]} {j}")
 
