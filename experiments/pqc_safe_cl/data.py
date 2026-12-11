@@ -30,7 +30,7 @@ _RULES = [
     ("recon", r"recon|scan|portscan|sweep|discovery|probe|scanning|fingerprint"),
     ("bruteforce", r"brute|ssh-patator|ftp-patator|dictionary|password"),
     ("web", r"sql|xss|injection|web|browser|upload|lfi|rfi"),
-    ("malware_botnet", r"bot|mirai|backdoor|ransom|trojan|malware|c2|infiltration"),
+    ("malware_botnet", r"bot|mirai|backdoor|ransom|trojan|malware|c2|infilt"),
     ("spoofing_mitm", r"spoof|mitm|arp|dns"),
     ("exploit", r"cve-|\brce\b|escape|exploit|privilege|heartbleed|vulnerab"),
 ]
@@ -92,7 +92,15 @@ NON_FEATURES = {"label", "attack", "attack_cat", "type", "class", "crypto", "tim
                 "src_ip", "dst_ip", "srcip", "dstip", "source_ip", "destination_ip", "src_port", "dst_port",
                 "sport", "dport", "ts", "stime", "ltime", "date", "dataset", "attack_type", "attack_label",
                 "frame.time", "ip.src_host", "ip.dst_host", "dataset_source", "integration_timestamp",
-                "record_id", "security_domain", "data_category", "threat_type", "source_file"}
+                "record_id", "security_domain", "data_category", "threat_type", "source_file",
+                # IIS3D integration metadata: constant per source file, so it encodes the capture day (= the label)
+                "source_path", "file_size_mb", "research_grade", "sampling_method",
+                # Edge-IIoTset: the authors' own drop list (Ferrag et al. 2022) ...
+                "arp.dst.proto_ipv4", "arp.src.proto_ipv4", "http.file_data", "http.request.full_uri",
+                "icmp.transmit_timestamp", "http.request.uri.query", "tcp.options", "tcp.payload", "tcp.srcport",
+                "tcp.dstport", "udp.port", "mqtt.msg",
+                # ... plus per-connection counters/checksums that identify a session rather than describe it
+                "tcp.checksum", "tcp.seq", "tcp.ack", "tcp.ack_raw", "icmp.checksum", "udp.stream", "mbtcp.trans_id"}
 
 
 def norm(c):
@@ -108,7 +116,7 @@ def coarse_label(s):
 
 
 def load_csv(path, label_col=None, nrows=None, time_col=None):
-    df = pd.read_csv(path, nrows=nrows, low_memory=False)
+    df = pd.read_csv(path, nrows=nrows or None, low_memory=False)
     df.columns = [c.strip() for c in df.columns]
     if label_col is None:
         # Binary 0/1 labels next to a multi-class attack column (TON_IoT label+type, Edge-IIoT
@@ -116,9 +124,15 @@ def load_csv(path, label_col=None, nrows=None, time_col=None):
         label_col = pick_label_col(df.columns, lambda c: df[c].nunique())
     if label_col is None:
         raise ValueError(f"{path}: no label column found; pass --label_col")
-    if time_col and time_col in df.columns:
+    raw = df[label_col].astype(str).str.strip()
+    df = df[raw != label_col]                       # header lines repeated inside concatenated CSVs
+    t = None
+    if time_col:
         t = parse_time(df[time_col])
-        df = df.assign(_t=t).dropna(subset=["_t"]).sort_values("_t", kind="stable").drop(columns="_t")
+        ok = t.notna() & (t.dt.year >= 2000) & (t.dt.year <= 2030)   # corrupt clocks (1970, 2075, ...) dropped
+        df, t = df[ok.values], t[ok]
+        order = np.argsort(t.values, kind="stable")
+        df, t = df.iloc[order], t.iloc[order]
     names = label_names_for(path)
     raw = df[label_col].astype(str).str.strip()
     y = (raw.map(lambda v: names.get(v, v)) if names else raw).map(coarse_label)
@@ -127,7 +141,7 @@ def load_csv(path, label_col=None, nrows=None, time_col=None):
     feats.columns = [norm(c) for c in feats.columns]
     feats = feats.loc[:, ~feats.columns.duplicated()]
     extra = df["crypto"].astype(str).values if "crypto" in df.columns else None
-    return feats, y.values, extra
+    return feats, y.values, extra, (t.values if t is not None else None)
 
 
 def common_columns(frames, min_features=10):
@@ -143,18 +157,22 @@ def common_columns(frames, min_features=10):
 
 
 class Block:
-    """A contiguous run of flows (one split of one task)."""
+    """Flows of one split of one task: one or more contiguous segments, stored back to back.
+    `cuts` holds each segment's start offset; windows never cross a segment boundary."""
 
-    def __init__(self, X, y):
+    def __init__(self, X, y, cuts=None):
         self.X, self.y = X.astype(np.float32), y.astype(np.int64)
+        self.cuts = np.asarray(cuts if cuts is not None else [0], dtype=np.int64)
 
 
 class WindowDataset(Dataset):
-    """Windows of T consecutive flows inside one block; label = last flow's label."""
+    """Windows of T consecutive flows inside one segment; label = last flow's label."""
 
     def __init__(self, block, T, stride=1):
         self.b, self.T = block, T
-        self.starts = np.arange(0, max(len(block.y) - T + 1, 0), stride)
+        ends = list(block.cuts[1:]) + [len(block.y)]
+        self.starts = np.concatenate([np.arange(a, max(e - T + 1, a), stride) for a, e in zip(block.cuts, ends)]
+                                     + [np.zeros(0, np.int64)]).astype(np.int64)
 
     def __len__(self):
         return len(self.starts)
@@ -164,26 +182,57 @@ class WindowDataset(Dataset):
         return torch.from_numpy(self.b.X[s:s + self.T]), int(self.b.y[s + self.T - 1])
 
 
-def _split(X, y, fr=(0.7, 0.1, 0.2)):
+SPLIT_PATTERN = "tetvttettt"          # per 10 segments of one kind: 7 train, 1 val, 2 test; a class with
+                                       # 2 segments reaches train and test, with 4 also val
+
+
+def _split(X, y, seg_rows=500, gap=16):
+    """Blocked, class-aware split. The task's flows (in time order) are cut into segments of `seg_rows`
+    rows. Each segment is labelled by its most frequent attack class (benign if it has none) and, per
+    label, segments are dealt to train/val/test in time order by SPLIT_PATTERN. So an attack burst of a
+    few minutes reaches all three splits, while each window stays inside one segment of real, in-order
+    traffic. The first `gap` rows of every segment are discarded (purge), so no flow in one split sits
+    right next to a flow of another. seg_rows=0 restores one contiguous 70/10/20 cut."""
     n = len(y)
-    a, b = int(n * fr[0]), int(n * (fr[0] + fr[1]))
-    return Block(X[:a], y[:a]), Block(X[a:b], y[a:b]), Block(X[b:], y[b:])
+    if not seg_rows:
+        a, b = int(n * 0.7), int(n * 0.8)
+        return Block(X[:a], y[:a]), Block(X[a:b], y[a:b]), Block(X[b:], y[b:])
+    seg_rows = min(seg_rows, max(n // 40, 64))         # small tasks: at least ~40 segments
+    gap = min(gap, seg_rows // 8)
+    parts, dealt = {"t": [], "v": [], "e": []}, {}
+    for s0 in range(0, n, seg_rows):
+        lo, hi = s0 + (gap if s0 else 0), min(s0 + seg_rows, n)
+        if hi <= lo:
+            continue
+        att = y[s0:hi][y[s0:hi] != 0]                   # class 0 = benign
+        kind = int(np.bincount(att).argmax()) if len(att) else 0
+        i = dealt.get(kind, 0); dealt[kind] = i + 1
+        parts[SPLIT_PATTERN[i % len(SPLIT_PATTERN)]].append((lo, hi))
+    out = []
+    for k in "tve":
+        segs = parts[k] or [(0, 0)]
+        idx = np.concatenate([np.arange(a, b) for a, b in segs])
+        cuts = np.cumsum([0] + [b - a for a, b in segs[:-1]])
+        out.append(Block(X[idx], y[idx], cuts))
+    return tuple(out)
 
 
-def build_stream(kind, paths, n_tasks=None, nrows=None, pqc_schedule=None, label_col=None, time_col=None, seed=0):
+def build_stream(kind, paths, n_tasks=None, nrows=None, pqc_schedule=None, label_col=None, time_col=None, seed=0,
+                 period=None, seg_rows=500, min_task_rows=20000):
     """Returns (tasks, feature_names, class_names); tasks = list of dict(train, val, test, name).
 
     Cached on disk (env PQC_CACHE, default ~/.cache/pqc_safe_cl) so a grid of hundreds of runs
     parses each CSV once; the cache key covers the files' paths, sizes and mtimes and all options.
     """
     key = repr((kind, [(os.path.abspath(p), os.path.getsize(p), os.path.getmtime(p)) for p in paths],
-                n_tasks, nrows, list(pqc_schedule or []), label_col, time_col, COARSE, _RULES, LABEL_NAMES, 3))
+                n_tasks, nrows, list(pqc_schedule or []), label_col, time_col, period, seg_rows, min_task_rows,
+                COARSE, _RULES, LABEL_NAMES, sorted(NON_FEATURES), SPLIT_PATTERN, 4))
     cdir = os.path.expanduser(os.environ.get("PQC_CACHE", "~/.cache/pqc_safe_cl"))
     cfile = os.path.join(cdir, hashlib.sha1(key.encode()).hexdigest() + ".pkl")
     if os.path.exists(cfile):
         with open(cfile, "rb") as f:
             return pickle.load(f)
-    out = _build_stream(kind, paths, n_tasks, nrows, pqc_schedule, label_col, time_col)
+    out = _build_stream(kind, paths, n_tasks, nrows, pqc_schedule, label_col, time_col, period, seg_rows, min_task_rows)
     os.makedirs(cdir, exist_ok=True)
     tmp = f"{cfile}.{os.getpid()}.tmp"
     with open(tmp, "wb") as f:
@@ -192,19 +241,43 @@ def build_stream(kind, paths, n_tasks=None, nrows=None, pqc_schedule=None, label
     return out
 
 
-def _build_stream(kind, paths, n_tasks, nrows, pqc_schedule, label_col, time_col):
+def _periods(t, period, min_rows):
+    """Contiguous task boundaries at calendar periods ('D' day, 'h' hour, 'M' month, ...). A period
+    with fewer than min_rows flows is merged into the task before it (or the next, if it is first)."""
+    key = pd.Series(t).dt.to_period(period).astype(str).values
+    change = np.flatnonzero(key[1:] != key[:-1]) + 1
+    bounds = [0, *change.tolist(), len(key)]
+    groups = [[bounds[i], bounds[i + 1], key[bounds[i]]] for i in range(len(bounds) - 1)]
+    merged = []
+    for g in groups:
+        if merged and (g[1] - g[0] < min_rows or merged[-1][1] - merged[-1][0] < min_rows):
+            merged[-1][1] = g[1]
+            merged[-1][2] = merged[-1][2].split("..")[0] + ".." + g[2]
+        else:
+            merged.append(g)
+    return [(a, b, name) for a, b, name in merged]
+
+
+def _build_stream(kind, paths, n_tasks, nrows, pqc_schedule, label_col, time_col, period=None, seg_rows=500,
+                  min_task_rows=20000):
     loaded = [load_csv(p, label_col, nrows, time_col) for p in paths]
     cols = common_columns([l[0] for l in loaded]) if len(loaded) > 1 else list(loaded[0][0].columns)
     cls_idx = {c: i for i, c in enumerate(COARSE)}
     raw = []
     if kind == "cross_dataset":
-        for p, (f, y, _) in zip(paths, loaded):
+        for p, (f, y, _, _) in zip(paths, loaded):
             raw.append((str(p).split("/")[-1], f[cols].values, np.array([cls_idx[v] for v in y])))
     elif kind == "temporal":
-        f, y, _ = loaded[0]
+        f, y, _, t = loaded[0]
         X, Y = f[cols].values, np.array([cls_idx[v] for v in y])
-        for k, (xs, ys) in enumerate(zip(np.array_split(X, n_tasks), np.array_split(Y, n_tasks))):
-            raw.append((f"period{k}", xs, ys))
+        if period:
+            if t is None:
+                raise ValueError("--period needs --time_col")
+            for a, b, name in _periods(t, period, min_task_rows):
+                raw.append((name, X[a:b], Y[a:b]))
+        else:                                   # equal-count periods, in time order (or file order)
+            for k, (xs, ys) in enumerate(zip(np.array_split(X, n_tasks), np.array_split(Y, n_tasks))):
+                raw.append((f"period{k}", xs, ys))
     elif kind == "pqc":
         f = pd.concat([l[0][cols] for l in loaded]); y = np.concatenate([l[1] for l in loaded])
         crypto = np.concatenate([l[2] for l in loaded])
@@ -221,8 +294,10 @@ def _build_stream(kind, paths, n_tasks, nrows, pqc_schedule, label_col, time_col
         raise ValueError(kind)
     tasks = []
     for name, X, Y in raw:
-        tr, va, te = _split(X, Y)
-        tasks.append(dict(name=name, train=tr, val=va, test=te))
+        tr, va, te = _split(X, Y, seg_rows)
+        tasks.append(dict(name=name, train=tr, val=va, test=te,
+                          counts={k: dict(zip(*[a.tolist() for a in np.unique(b.y, return_counts=True)]))
+                                  for k, b in (("train", tr), ("val", va), ("test", te))}))
     mu = tasks[0]["train"].X.mean(0); sd = tasks[0]["train"].X.std(0) + 1e-6
     for t in tasks:
         for k in ("train", "val", "test"):

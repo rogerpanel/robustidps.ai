@@ -46,7 +46,7 @@ def main():
     a.add_argument("--data_dir", required=True)
     a.add_argument("--csvs", nargs="+", default=DEFAULT_CSVS, help="file names inside data_dir, in task order")
     a.add_argument("--stream", default="cross_dataset")
-    a.add_argument("--nrows", type=int, default=400000)
+    a.add_argument("--nrows", type=int, default=400000, help="rows read per CSV; 0 = all")
     a.add_argument("--seeds", type=int, default=10)
     a.add_argument("--lam", type=float, default=100)
     a.add_argument("--out", default=os.path.join(EXP, "results"))
@@ -87,11 +87,17 @@ def main():
         skip = " --skip_existing " + " ".join(map(shlex.quote, args.done))
         cmds = [l.split(" ", 1)[1].replace("python ", f"{sys.executable} ", 1) + skip for l in lines]
 
-    # Warm the data cache once so parallel runs don't all parse the CSVs at the same time.
-    subprocess.run([sys.executable, "-c",
-                    "import sys; from pqc_safe_cl.data import build_stream; "
-                    f"build_stream({args.stream!r}, {csvs!r}, 5, {args.nrows}, [0.0,0.1,0.3,0.6,1.0])"],
-                   check=True, env=env)
+    # Build and cache the stream once (same arguments as the runs), so parallel runs don't all parse the
+    # CSVs at the same time; also prints each task's class counts per split into the log.
+    prep = (f"{sys.executable} -m pqc_safe_cl.run_cl --stream {args.stream} --csv {' '.join(map(shlex.quote, csvs))} "
+            f"--nrows {args.nrows} {args.extra} --prepare_only")
+    print(prep, flush=True)
+    r = subprocess.run(prep, shell=True, env=env, capture_output=True, text=True)
+    print(r.stdout[-20000:], r.stderr[-5000:], flush=True)
+    if r.returncode:
+        sys.exit("stream preparation failed (see above)")
+    with open(os.path.join(args.out, f"{args.stage}_tasks.txt"), "w") as f:      # per-task class counts, packed
+        f.write(prep + "\n" + r.stdout)
 
     deadline = time.time() + args.budget_hours * 3600
     lock, stats = threading.Lock(), dict(ok=0, failed=0, skipped_budget=0)

@@ -9,7 +9,7 @@ Methods: ft (fine-tune), replay (replay only), diag | chblock | lowrank (EWC wit
 Fisher, + replay if --replay > 0), joint (upper bound: train on all tasks seen so far).
 Records test AND validation accuracy matrices so lambda can be chosen on validation.
 """
-import argparse, json, os, time
+import argparse, json, os, re, time
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -29,7 +29,12 @@ def get_args(argv=None):
     a.add_argument("--pqc_schedule", type=float, nargs="*", default=[0.0, 0.1, 0.3, 0.6, 1.0])
     a.add_argument("--nrows", type=int, default=None)
     a.add_argument("--label_col", default=None)
-    a.add_argument("--time_col", default=None)
+    a.add_argument("--time_col", default=None, help="sort flows by this timestamp (rows with corrupt clocks dropped)")
+    a.add_argument("--period", default=None, help="temporal stream: one task per calendar period, e.g. D (day), h, M")
+    a.add_argument("--min_task_rows", type=int, default=20000, help="smaller periods merge into the previous task")
+    a.add_argument("--seg_rows", type=int, default=500, help="blocked train/val/test split segment; 0 = one 70/10/20 cut")
+    a.add_argument("--tag", default=None, help="results file prefix; default = first CSV's name")
+    a.add_argument("--prepare_only", action="store_true", help="build and cache the stream, print its tasks, exit")
     a.add_argument("--arch", default="mamba", choices=["mamba", "s4d", "gru", "lstm", "transformer"])
     a.add_argument("--d_model", type=int, default=64)
     a.add_argument("--n_layers", type=int, default=2)
@@ -113,8 +118,9 @@ def recurrence_stats(model, x):
 
 def main(argv=None):
     args = get_args(argv)
-    fn = f"{args.stream}_{args.arch}_{args.method}_lam{args.lam:g}_{args.fisher_type}_s{args.seed}.json"
-    if args.skip_existing is not None:
+    tag = args.tag or re.sub(r"[^a-z0-9]+", "-", os.path.splitext(os.path.basename(args.csv[0]))[0].lower())[:24]
+    fn = f"{tag}_{args.stream}_{args.arch}_{args.method}_lam{args.lam:g}_{args.fisher_type}_s{args.seed}.json"
+    if args.skip_existing is not None and not args.prepare_only:
         import glob
         for d in [args.out] + list(args.skip_existing):
             if glob.glob(os.path.join(d, "**", fn), recursive=True):
@@ -123,7 +129,14 @@ def main(argv=None):
     torch.manual_seed(args.seed); rng = np.random.default_rng(args.seed)
     dev = args.device
     tasks, cols, classes = build_stream(args.stream, args.csv, args.n_tasks, args.nrows,
-                                        args.pqc_schedule, args.label_col, args.time_col, args.seed)
+                                        args.pqc_schedule, args.label_col, args.time_col, args.seed,
+                                        args.period, args.seg_rows, args.min_task_rows)
+    task_info = [dict(name=t["name"], counts={k: {classes[c]: n for c, n in v.items()} for k, v in t["counts"].items()})
+                 for t in tasks]
+    if args.prepare_only:
+        for ti in task_info:
+            print(ti["name"], json.dumps(ti["counts"]))
+        return None
     model = build_model(args.arch, len(cols), len(classes), d_model=args.d_model,
                         n_layers=args.n_layers, d_state=args.d_state).to(dev)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
@@ -176,7 +189,7 @@ def main(argv=None):
         return dict(AA=float(np.nanmean(M[-1])),
                     BWT=float(np.mean([M[-1, j] - M[j, j] for j in range(nT - 1)])) if nT > 1 else 0.0,
                     FWT=float(np.mean([M[j - 1, j] for j in range(1, nT)])) if nT > 1 else 0.0)
-    res = dict(args=vars(args), features=cols, classes=classes, tasks=[t["name"] for t in tasks],
+    res = dict(args=vars(args), features=cols, classes=classes, tasks=[t["name"] for t in tasks], task_info=task_info,
                n_params=sum(p.numel() for p in model.parameters()),
                seconds=time.time() - t_start, per_task=diag,
                R={k: v.tolist() for k, v in R.items()},
