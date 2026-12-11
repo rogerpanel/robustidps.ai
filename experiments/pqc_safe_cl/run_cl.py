@@ -64,16 +64,28 @@ def subsample(ds, k, rng):
 
 
 @torch.no_grad()
-def evaluate(model, ds, dev, bs=1024):
+def predict(model, ds, dev, bs=1024):
     model.eval()
     P, Y = [], []
-    for x, y in DataLoader(ds, bs):
-        P.append(model(x.to(dev)).argmax(-1).cpu()); Y.append(y)
+    with torch.no_grad():
+        for x, y in DataLoader(ds, bs):
+            P.append(model(x.to(dev)).argmax(-1).cpu()); Y.append(y)
     model.train()
     if not P:
-        return float("nan"), float("nan")
-    P, Y = torch.cat(P).numpy(), torch.cat(Y).numpy()
-    return float((P == Y).mean()), float(f1_score(Y, P, average="macro"))
+        return np.zeros(0, np.int64), np.zeros(0, np.int64)
+    return torch.cat(P).numpy(), torch.cat(Y).numpy()
+
+
+def task_metrics(P, Y):
+    """acc; f1 = macro-F1 over the classes present in this test set (a class the task does not contain
+    cannot be forgotten or learnt there, so it must not enter its average); bf1 = attack-vs-benign F1
+    (class 0 = benign), NaN for a benign-only set."""
+    if len(Y) == 0:
+        return dict(acc=np.nan, f1=np.nan, bf1=np.nan)
+    present = np.unique(Y)
+    return dict(acc=float((P == Y).mean()),
+                f1=float(f1_score(Y, P, labels=present, average="macro", zero_division=0)),
+                bf1=float(f1_score(Y != 0, P != 0, zero_division=0)) if (Y != 0).any() else np.nan)
 
 
 class Reservoir:
@@ -141,10 +153,11 @@ def main(argv=None):
                         n_layers=args.n_layers, d_state=args.d_state).to(dev)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     nT = len(tasks)
-    R = {k: np.full((nT, nT), np.nan) for k in ("acc_test", "f1_test", "acc_val", "f1_val")}
+    R = {f"{m}_{sp}": np.full((nT, nT), np.nan) for m in ("acc", "f1", "bf1") for sp in ("test", "val")}
     penalties, buf, diag, seen_train = [], Reservoir(args.replay, rng), [], []
     use_replay = args.method == "replay" or (args.method in ("diag", "chblock", "layerblock", "lowrank") and args.replay > 0)
     t_start = time.time()
+    final_P, final_Y = [], []
     for t, task in enumerate(tasks):
         tr = WindowDataset(task["train"], args.T)
         seen_train.append(tr)
@@ -180,20 +193,29 @@ def main(argv=None):
             del scores
         info["fisher_seconds"] = time.time() - t_f
         for j, tj in enumerate(tasks):
-            R["acc_test"][t, j], R["f1_test"][t, j] = evaluate(model, subsample(WindowDataset(tj["test"], args.T), args.max_eval_windows, rng), dev)
-            R["acc_val"][t, j], R["f1_val"][t, j] = evaluate(model, subsample(WindowDataset(tj["val"], args.T), args.max_eval_windows, rng), dev)
+            for sp in ("test", "val"):
+                P, Y = predict(model, subsample(WindowDataset(tj[sp], args.T), args.max_eval_windows, rng), dev)
+                for m, v in task_metrics(P, Y).items():
+                    R[f"{m}_{sp}"][t, j] = v
+                if sp == "test" and t == nT - 1:
+                    final_P.append(P); final_Y.append(Y)
         diag.append(info)
         print(f"[task {t}] {task['name']}  acc_test row = {np.round(R['acc_test'][t], 3).tolist()}", flush=True)
 
     def summarise(M):
-        return dict(AA=float(np.nanmean(M[-1])),
-                    BWT=float(np.mean([M[-1, j] - M[j, j] for j in range(nT - 1)])) if nT > 1 else 0.0,
-                    FWT=float(np.mean([M[j - 1, j] for j in range(1, nT)])) if nT > 1 else 0.0)
+        with np.errstate(all="ignore"), __import__("warnings").catch_warnings():
+            __import__("warnings").simplefilter("ignore")
+            return dict(AA=float(np.nanmean(M[-1])),
+                        BWT=float(np.nanmean([M[-1, j] - M[j, j] for j in range(nT - 1)])) if nT > 1 else 0.0,
+                        FWT=float(np.nanmean([M[j - 1, j] for j in range(1, nT)])) if nT > 1 else 0.0)
+    fP, fY = np.concatenate(final_P), np.concatenate(final_Y)
+    # after the last task, on every task's test set together: recall per class (which attacks were forgotten)
+    final_recall = {classes[c]: float((fP[fY == c] == c).mean()) for c in np.unique(fY)}
     res = dict(args=vars(args), features=cols, classes=classes, tasks=[t["name"] for t in tasks], task_info=task_info,
                n_params=sum(p.numel() for p in model.parameters()),
                seconds=time.time() - t_start, per_task=diag,
                R={k: v.tolist() for k, v in R.items()},
-               summary={k: summarise(R[k]) for k in R})
+               summary={k: summarise(R[k]) for k in R}, final_recall=final_recall)
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, fn), "w") as f:
         json.dump(res, f, indent=1)

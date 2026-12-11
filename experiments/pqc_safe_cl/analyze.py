@@ -37,7 +37,7 @@ def holm(ps):
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("folder")
-    a.add_argument("--metric", default="f1", choices=["f1", "acc"])
+    a.add_argument("--metric", default="f1", choices=["f1", "acc", "bf1"])
     args = a.parse_args()
     runs = [json.load(open(f)) for f in glob.glob(os.path.join(args.folder, "*.json"))
             if not os.path.basename(f).startswith("summary_")]
