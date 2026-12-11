@@ -80,15 +80,48 @@ class SSMClassifier(nn.Module):
         return self.head(self.features(x))
 
 
+class _RNNLayer(nn.Module):
+    """GRU or LSTM layer written with plain linear maps (standard equations). torch.nn.GRU/LSTM cannot be
+    used here: their fused kernels do not support the per-sample gradients (vmap) the Fisher needs, and on
+    GPU their backward pass is unavailable in eval mode."""
+
+    def __init__(self, d_in, d, cell):
+        super().__init__()
+        self.cell, self.d = cell, d
+        g = 3 if cell == "gru" else 4
+        self.ih, self.hh = nn.Linear(d_in, g * d), nn.Linear(d, g * d)
+
+    def forward(self, x):                                  # (B, T, d_in) -> (B, T, d)
+        B, T, _ = x.shape
+        h = x.new_zeros(B, self.d)
+        c = x.new_zeros(B, self.d)
+        gi_all, out = self.ih(x), []
+        for t in range(T):
+            gi, gh = gi_all[:, t], self.hh(h)
+            if self.cell == "gru":
+                ir, iz, inn = gi.chunk(3, -1); hr, hz, hn = gh.chunk(3, -1)
+                r, z = torch.sigmoid(ir + hr), torch.sigmoid(iz + hz)
+                n = torch.tanh(inn + r * hn)
+                h = (1 - z) * n + z * h
+            else:
+                i, f, g, o = (gi + gh).chunk(4, -1)
+                c = torch.sigmoid(f) * c + torch.sigmoid(i) * torch.tanh(g)
+                h = torch.sigmoid(o) * torch.tanh(c)
+            out.append(h)
+        return torch.stack(out, 1)
+
+
 class RNNClassifier(nn.Module):
     def __init__(self, n_features, n_classes, d_model=64, n_layers=2, cell="gru", dropout=0.1):
         super().__init__()
-        rnn = nn.GRU if cell == "gru" else nn.LSTM
-        self.rnn = rnn(n_features, d_model, n_layers, batch_first=True, dropout=dropout)
+        self.blocks = nn.ModuleList([_RNNLayer(n_features if i == 0 else d_model, d_model, cell) for i in range(n_layers)])
+        self.drop = nn.Dropout(dropout)
         self.head = nn.Linear(d_model, n_classes)
 
     def forward(self, x):
-        return self.head(self.rnn(x)[0][:, -1])
+        for i, blk in enumerate(self.blocks):
+            x = blk(x if i == 0 else self.drop(x))
+        return self.head(x[:, -1])
 
 
 class TransformerClassifier(nn.Module):

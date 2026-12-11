@@ -132,7 +132,7 @@ def main(argv=None):
     args = get_args(argv)
     tag = args.tag or re.sub(r"[^a-z0-9]+", "-", os.path.splitext(os.path.basename(args.csv[0]))[0].lower())[:24]
     rtag = f"_r{args.replay}" if args.replay != 5000 and args.method not in ("ft", "joint") else ""
-    fn = f"{tag}_{args.stream}_{args.arch}_{args.method}_lam{args.lam:g}_{args.fisher_type}{rtag}_s{args.seed}.json"
+    fn = f"{tag}_{args.stream}_{args.arch}_{args.method}_lam{args.lam:g}_{args.fisher_type}{rtag}{"_dg" if args.diagnose else ""}_s{args.seed}.json"
     if args.skip_existing is not None and not args.prepare_only:
         import glob
         for d in [args.out] + list(args.skip_existing):
@@ -158,7 +158,7 @@ def main(argv=None):
     penalties, buf, diag, seen_train = [], Reservoir(args.replay, rng), [], []
     use_replay = args.method == "replay" or (args.method in ("diag", "chblock", "layerblock", "lowrank") and args.replay > 0)
     t_start = time.time()
-    final_P, final_Y = [], []
+    final_P, final_Y, nonfinite = [], [], 0
     for t, task in enumerate(tasks):
         tr = WindowDataset(task["train"], args.T)
         seen_train.append(tr)
@@ -173,6 +173,9 @@ def main(argv=None):
                 loss = F.cross_entropy(model(x), y)
                 for pen in penalties:
                     loss = loss + 0.5 * args.lam * pen(model)
+                if not torch.isfinite(loss):          # counted and reported, never silently trained on
+                    nonfinite += 1
+                    continue
                 opt.zero_grad(); loss.backward(); opt.step()
         if use_replay:
             k = min(len(tr), max(1, args.replay // nT))
@@ -216,7 +219,8 @@ def main(argv=None):
                n_params=sum(p.numel() for p in model.parameters()),
                seconds=time.time() - t_start, per_task=diag,
                R={k: v.tolist() for k, v in R.items()},
-               summary={k: summarise(R[k]) for k in R}, final_recall=final_recall)
+               summary={k: summarise(R[k]) for k in R}, final_recall=final_recall,
+               nonfinite_steps=nonfinite)
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, fn), "w") as f:
         json.dump(res, f, indent=1)

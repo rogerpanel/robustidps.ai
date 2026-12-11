@@ -14,11 +14,13 @@ Presets
 import argparse, itertools, shlex
 
 LAMS = [1, 3, 10, 30, 100, 300, 1000, 3000, 10000]
+LAMS_HIGH = [30000, 100000, 300000, 1000000]
+LAMS_ARCH = [10000, 100000, 1000000]
 
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument("--preset", required=True, choices=["e1", "e2", "e2r", "e2a", "e2f"])
+    a.add_argument("--preset", required=True, choices=["e1", "e2", "e2r", "e2rx", "e2a", "e2f"])
     a.add_argument("--csv", nargs="+", required=True)
     a.add_argument("--stream", default="cross_dataset")
     a.add_argument("--seeds", type=int, default=10)
@@ -30,26 +32,35 @@ def main():
     base = f"python -m pqc_safe_cl.run_cl --stream {args.stream} --csv {' '.join(map(shlex.quote, args.csv))} {args.extra}"
     jobs = []
     S = range(args.seeds)
+    EWC = ["diag", "chblock", "layerblock", "lowrank"]
+    R0 = "--replay 0"                      # replay-free regime: no stored traffic
     if args.preset == "e1":
+        # Selective (Mamba) vs non-selective (S4D) SSM with Fisher and recurrence diagnostics, both regimes.
         for arch, s in itertools.product(["mamba", "s4d"], S):
-            jobs.append(f"{base} --arch {arch} --method diag --lam {args.lam} --diagnose --seed {s} --out {args.out}/e1")
+            jobs.append(f"{base} --arch {arch} --method diag --lam 10 --diagnose --seed {s} --out {args.out}/e1")
+            jobs.append(f"{base} --arch {arch} --method layerblock --lam 10000 {R0} --diagnose --seed {s} --out {args.out}/e1")
     elif args.preset == "e2":
         for s in S:
             for m in ["ft", "replay", "joint"]:
                 jobs.append(f"{base} --arch mamba --method {m} --seed {s} --out {args.out}/e2")
-            for m, lam in itertools.product(["diag", "chblock", "layerblock", "lowrank"], LAMS):
+            for m, lam in itertools.product(EWC, LAMS):
                 jobs.append(f"{base} --arch mamba --method {m} --lam {lam} --seed {s} --out {args.out}/e2")
-    elif args.preset == "e2r":      # replay-free: no stored traffic, the Fisher penalty is the only protection
+    elif args.preset == "e2r":      # replay-free: the Fisher penalty is the only protection
         for s in S:
             jobs.append(f"{base} --arch mamba --method ft --seed {s} --out {args.out}/e2r")
-            for m, lam in itertools.product(["diag", "chblock", "layerblock", "lowrank"], LAMS):
-                jobs.append(f"{base} --arch mamba --method {m} --lam {lam} --replay 0 --seed {s} --out {args.out}/e2r")
-    elif args.preset == "e2a":
-        for arch, m, s in itertools.product(["mamba", "s4d", "gru", "lstm", "transformer"], ["diag", "chblock", "layerblock", "lowrank"], S):
-            jobs.append(f"{base} --arch {arch} --method {m} --lam {args.lam} --diagnose --seed {s} --out {args.out}/e2a")
-    elif args.preset == "e2f":
-        for m, ft, s in itertools.product(["diag", "layerblock"], ["true", "empirical"], S):
-            jobs.append(f"{base} --arch mamba --method {m} --lam {args.lam} --fisher_type {ft} --seed {s} --out {args.out}/e2f")
+            for m, lam in itertools.product(EWC, LAMS):
+                jobs.append(f"{base} --arch mamba --method {m} --lam {lam} {R0} --seed {s} --out {args.out}/e2r")
+    elif args.preset == "e2rx":     # e2r chose the largest lambda in the grid, so the grid is extended upward
+        for s, m, lam in itertools.product(S, EWC, LAMS_HIGH):
+            jobs.append(f"{base} --arch mamba --method {m} --lam {lam} {R0} --seed {s} --out {args.out}/e2r")
+    elif args.preset == "e2a":      # other architectures, replay-free; lambda chosen per architecture on validation
+        for s, arch in itertools.product(S, ["s4d", "gru", "lstm", "transformer"]):
+            jobs.append(f"{base} --arch {arch} --method ft --seed {s} --out {args.out}/e2a")
+            for m, lam in itertools.product(["diag", "layerblock"], LAMS_ARCH):
+                jobs.append(f"{base} --arch {arch} --method {m} --lam {lam} {R0} --seed {s} --out {args.out}/e2a")
+    elif args.preset == "e2f":      # empirical Fisher (data labels) vs the true Fisher runs already in e2r
+        for s, m, lam in itertools.product(S, ["diag", "layerblock"], LAMS_ARCH):
+            jobs.append(f"{base} --arch mamba --method {m} --lam {lam} --fisher_type empirical {R0} --seed {s} --out {args.out}/e2r")
     for i, j in enumerate(jobs):
         print(f"CUDA_VISIBLE_DEVICES={args.gpus[i % len(args.gpus)]} {j}")
 
